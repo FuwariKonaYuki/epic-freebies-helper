@@ -456,3 +456,8 @@ Avatar wall template:
   </sub>
 </p>
 -->
+
+
+### Fork workflow note
+
+For a fork, enable the scheduled workflow once from the Actions page. GitHub keeps scheduled workflows disabled on newly created forks until they have been enabled manually; after that, use Run workflow for an immediate test run.
