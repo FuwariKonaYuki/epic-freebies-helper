@@ -7,7 +7,7 @@ Language versions:
 
 The repository already includes [`.github/workflows/epic-gamer.yml`](epic-gamer.yml). Using it directly is the recommended way to run scheduled claims.
 
-The default schedule is now once per week: `Thursday 23:20 China Standard Time` (`UTC 15:20` in GitHub cron). That puts the run after the weekly Epic refresh, which is a better default for most users.
+The weekly run follows Pacific time so it stays 20 minutes after the usual 08:00 refresh year-round.
 
 ## What the Workflow Does
 
@@ -25,20 +25,53 @@ The workflow is triggered by GitHub `schedule` and `workflow_dispatch`. APSchedu
 
 ## Default Schedule
 
-- Default schedule: once every Thursday
-- GitHub cron: `20 15 * * 4`
-- Time: `Thursday 15:20 UTC` / `Thursday 23:20 China Standard Time`
+- Weekly schedule: `20 8 * * 4` in `America/Los_Angeles` (Thursday 08:20 Pacific).
+- China time: Thursday 23:20 during US daylight saving time or Friday 00:20 during US standard time.
+
+For daily giveaways, set the **repository variable** `EPIC_HOLIDAY_DAILY` to `true` under Settings → Secrets and variables → Actions → Variables. Each December and January (Pacific dates), the same job also runs at 08:20 on the other six days. Remove the variable after the event to skip those extra jobs and save Actions minutes and model usage. GitHub may delay or drop scheduled runs. Use **Run workflow** if a short offer is about to expire.
 
 If you want a different time, edit the `schedule` section inside [`.github/workflows/epic-gamer.yml`](epic-gamer.yml). The easiest way is to open that file on GitHub, click the pencil icon, update the cron line, and commit the change.
 
-## Required Secrets
+## Secrets and Variables
+
+Keep account credentials and API keys in `Secrets`. Store `LLM_PROVIDER` and all `*_MODEL` names in `Variables`; the workflow reads Variables first and retains fallback support for existing Secrets. Startup logs print the effective model routing, including `SPATIAL_PATH_REASONER_MODEL`. GitHub masks values that still exist as Secrets.
 
 Required in all cases:
 
 | Secret | Description |
 | --- | --- |
-| `EPIC_EMAIL` | Epic account email, with 2FA disabled |
-| `EPIC_PASSWORD` | Epic account password, with 2FA disabled |
+| `EPIC_EMAIL` | Epic account email; email/SMS 2FA must be disabled |
+| `EPIC_PASSWORD` | Epic account password; email/SMS 2FA must be disabled |
+
+If the account uses authenticator-app 2FA, optionally configure:
+
+| Secret | Description |
+| --- | --- |
+| `EPIC_TOTP_SECRET` | The Base32 secret encoded in the authenticator QR code; do not enter the current six-digit code |
+
+When this Secret is absent, the existing login behavior remains unchanged. Email codes, SMS codes, and Passkeys are not supported.
+
+To receive Telegram claim summaries, optionally configure:
+
+| Secret | Description |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Telegram Bot Token |
+| `TELEGRAM_CHAT_ID` | Telegram chat ID |
+
+Both Secrets must be present before a notification is sent. Delivery failures do not affect the claim task; when they are absent, the existing behavior remains unchanged.
+
+To also receive WXPush (WeChat template message) claim summaries, deploy your own [wxpush](https://github.com/frankiejun/wxpush) service first, then add these Secrets:
+
+| Secret | Description |
+| --- | --- |
+| `WXPUSH_ENDPOINT` | wxpush service root (for example `https://your-worker.workers.dev`); `/wxsend` is appended automatically |
+| `WXPUSH_TOKEN` | The `API_TOKEN` you set when deploying wxpush |
+
+Optional Secrets: `WXPUSH_USERID` (overrides default recipients), `WXPUSH_TEMPLATE_ID` (overrides default template), `WXPUSH_BASE_URL` (tap-through URL; defaults to the wxpush `/skin` page).
+
+WXPush is independent from Telegram and both can be enabled at once; a delivery failure on either channel never affects the claim task. WeChat template title fields are limited to about 20 characters without newlines, so the title is a dense single-line summary carrying the key counts (`new x` / `failed x`); the content carries the full game list. WeChat native popups show only the first ~20 characters of the content — tap the message to open the wxpush `/skin` page for the complete list.
+
+If shared cloud IP reputation causes harder hCaptcha challenges, you may optionally add a `BROWSER_PROXY` Secret in the form `http://username:password@host:port`, `https://...`, `socks4://...`, or `socks5://...`. Browser networking is unchanged when it is absent.
 
 If you use the official Gemini API:
 
@@ -83,7 +116,7 @@ The program also checks these per-task overrides first. If they are not set, the
 - `SPATIAL_POINT_REASONER_MODEL`
 - `SPATIAL_PATH_REASONER_MODEL`
 
-These values can also be configured directly as GitHub Secrets. The workflow already passes them through.
+Store these non-sensitive values as GitHub Variables. Existing forks can continue using same-named Secrets through the workflow fallback.
 
 ## Local One-Shot Debugging
 
@@ -166,7 +199,13 @@ Example log for a 429 rate-limit case:
 
 ![GLM 429 rate limit log](../../docs/images/faq/glm-429-rate-limit.png)
 
-### 4. Why is the default schedule weekly now?
+### 4. hCaptcha repeatedly logs GLM timeouts or HSW decoding failures
+
+Sync the latest `master` from the upstream repository first. The current version reports a single GLM timeout as `GLM request timed out after ...` and limits network attempts so retries cannot consume the entire challenge budget. It also requests `hsw.js` without compression to avoid `NS_ERROR_INVALID_CONTENT_ENCODING` in Camoufox/Firefox.
+
+These safeguards do not bypass Epic or hCaptcha risk controls. If difficult challenges continue after syncing, verify GLM API stability and consider configuring `BROWSER_PROXY`; GitHub-hosted runners still use shared outbound IPs that may increase challenge difficulty. Do not disable `glm-4.6v` thinking just to reduce latency: replaying this failure sample showed materially worse point-selection accuracy with thinking disabled.
+
+### 5. Why is the default schedule weekly now?
 
 Epic weekly freebies usually refresh on Thursday. For most regular users, running once after the refresh is a better default: it uses fewer GitHub Actions minutes and matches the real claim cycle more closely.
 

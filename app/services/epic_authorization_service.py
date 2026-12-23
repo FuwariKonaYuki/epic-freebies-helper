@@ -14,15 +14,28 @@ from contextlib import suppress
 os.environ.setdefault("MPLBACKEND", "Agg")
 
 from hcaptcha_challenger.agent import AgentV
+from hcaptcha_challenger.models import ChallengeSignal
 from loguru import logger
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import expect, Page, Response
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from extensions.hcaptcha_runtime import wait_for_challenge_signal
+from services.epic_totp_service import redact_totp_inputs, submit_totp_challenge, totp_login_enabled
 from settings import SCREENSHOTS_DIR, settings
 
 URL_CLAIM = "https://store.epicgames.com/en-US/free-games"
 URL_ORDER_HISTORY = "https://www.epicgames.com/account/v2/payment/ajaxGetOrderHistory"
+# 商店「Sign in」按钮实际跳转的 SSO 端点；全新 profile 下商店页可能整页未渲染，
+# 无法点按钮时直接访问它，客户端 ID 取自该按钮链接。
+URL_STORE_SSO = (
+    "https://www.epicgames.com/id/login/switch-account?lang=en-US"
+    "&redirect_uri=https%3A%2F%2Fstore.epicgames.com%2Ffree-games%3Flang%3Den-US"
+    "&client_id=875a3b57d3a640a6b7f9b4e883463ab4"
+)
+# 静默续期在一次认证流程内的最大尝试次数。凭据状态在一轮内基本不变，多次尝试只用于
+# 容忍单次页面渲染/网络抖动，避免失败时每一轮重试都空等一次完整超时。
+SILENT_HANDOFF_MAX_ATTEMPTS = 2
 
 
 class EpicAuthenticationFatalError(RuntimeError):
@@ -41,6 +54,9 @@ class EpicAuthorization:
         self._is_login_success_signal = asyncio.Queue()
         self._login_error_signal = asyncio.Queue()
         self._is_refresh_csrf_signal = asyncio.Queue()
+        self._totp_attempts = 0
+        self._invalid_totp_rejections = 0
+        self._last_captcha_totp_refresh_at = 0.0
 
     async def _on_response_anything(self, r: Response):
         if r.request.method != "POST" or "talon" in r.url:
@@ -66,9 +82,31 @@ class EpicAuthorization:
             with suppress(Exception):
                 queue.get_nowait()
 
+    def _drain_retryable_mfa_errors(self) -> None:
+        retained = []
+        while not self._login_error_signal.empty():
+            with suppress(Exception):
+                result = self._login_error_signal.get_nowait()
+                error_code = result.get("errorCode", "unknown_error")
+                if self._is_two_factor_required_error(
+                    error_code
+                ) or self._is_mfa_code_invalid_error(error_code):
+                    continue
+                retained.append(result)
+
+        for result in retained:
+            self._login_error_signal.put_nowait(result)
+
     @staticmethod
     def _is_two_factor_required_error(error_code: str) -> bool:
         return error_code == "errors.com.epicgames.common.two_factor_authentication.required"
+
+    @staticmethod
+    def _is_mfa_code_invalid_error(error_code: str) -> bool:
+        return error_code == "errors.com.epicgames.accountportal.mfa_code_invalid"
+
+    def _is_mfa_page(self) -> bool:
+        return "/id/login/mfa" in self.page.url.lower()
 
     async def _handle_right_account_validation(self):
         """
@@ -153,7 +191,7 @@ class EpicAuthorization:
             for selector in selectors:
                 with suppress(Exception):
                     locator = self.page.locator(selector).first
-                    if not await locator.is_visible(timeout=300):
+                    if not await locator.is_visible():
                         continue
                     await locator.click(timeout=2000, force=True)
                     await self.page.wait_for_timeout(1500)
@@ -333,8 +371,98 @@ class EpicAuthorization:
 
         raise PlaywrightTimeoutError("Timed out navigating to Epic claim page")
 
-    async def _await_login_outcome(self, point_url: str, timeout_seconds: int = 60) -> None:
-        deadline = time.monotonic() + timeout_seconds
+    async def _await_login_outcome(
+        self, point_url: str, agent: AgentV, timeout_seconds: int = 300
+    ) -> None:
+        started_at = time.monotonic()
+        deadline = started_at + timeout_seconds
+        hard_timeout_seconds = max(timeout_seconds, 180)
+        max_deadline = started_at + hard_timeout_seconds
+        max_totp_attempts = 6
+        max_invalid_totp_rejections = 3
+        captcha_totp_refresh_cooldown = 8.0
+
+        def extend_deadline(reason: str, seconds: int = 120) -> None:
+            nonlocal deadline
+
+            new_deadline = min(time.monotonic() + seconds, max_deadline)
+            if new_deadline > deadline:
+                deadline = new_deadline
+                logger.debug(
+                    "Extended Epic login outcome wait after {} | seconds_remaining={:.1f}",
+                    reason,
+                    max(deadline - time.monotonic(), 0),
+                )
+
+        async def submit_fresh_totp(reason: str) -> None:
+            if not totp_login_enabled():
+                raise EpicAuthenticationFatalError(reason)
+
+            if self._is_mfa_code_invalid_error(reason):
+                self._invalid_totp_rejections += 1
+                if self._invalid_totp_rejections >= max_invalid_totp_rejections:
+                    logger.error(
+                        "Epic rejected {} authenticator TOTP submission(s) as invalid "
+                        "or expired. Verify EPIC_TOTP_SECRET and the host clock.",
+                        self._invalid_totp_rejections,
+                    )
+                    raise EpicAuthenticationFatalError(reason)
+
+            if self._totp_attempts >= max_totp_attempts:
+                logger.error(
+                    "Epic still requires authenticator 2FA after {} TOTP submission(s); "
+                    "aborting. Verify EPIC_TOTP_SECRET, the host clock, and captcha reliability.",
+                    self._totp_attempts,
+                )
+                raise EpicAuthenticationFatalError(reason)
+
+            force_next_code = self._is_mfa_code_invalid_error(reason) or (
+                reason == "captcha_after_mfa" and self._totp_attempts > 0
+            )
+            self._totp_attempts += 1
+            self._drain_retryable_mfa_errors()
+            if not await submit_totp_challenge(
+                self.page,
+                force_next_code=force_next_code,
+                before_submit=self._drain_retryable_mfa_errors,
+            ):
+                if not self._is_mfa_page():
+                    logger.warning(
+                        "MFA page disappeared before fresh TOTP could be submitted; "
+                        "continuing to observe login outcome | current_url='{}'",
+                        self.page.url,
+                    )
+                    extend_deadline("mfa-page-disappeared", 60)
+                    return
+                raise EpicAuthenticationFatalError(reason)
+            extend_deadline("totp-submit", 120)
+
+        async def wait_for_mfa_captcha_settle(seconds: int = 8) -> bool:
+            settle_deadline = time.monotonic() + seconds
+            while time.monotonic() < settle_deadline:
+                if (
+                    not self._is_login_success_signal.empty()
+                    or not self._login_error_signal.empty()
+                ):
+                    return True
+
+                if not self._is_mfa_page():
+                    logger.warning(
+                        "MFA page disappeared after captcha; continuing to observe login outcome | current_url='{}'",
+                        self.page.url,
+                    )
+                    extend_deadline("mfa-page-disappeared", 60)
+                    return True
+
+                if await self._has_visible_hcaptcha():
+                    logger.debug(
+                        "Another login captcha is visible after MFA captcha; continuing captcha handling"
+                    )
+                    return True
+
+                await self.page.wait_for_timeout(500)
+
+            return False
 
         while time.monotonic() < deadline:
             if not self._login_error_signal.empty():
@@ -352,7 +480,18 @@ class EpicAuthorization:
                     raise RuntimeError(error_code)
 
                 if self._is_two_factor_required_error(error_code):
-                    raise EpicAuthenticationFatalError(error_code)
+                    await submit_fresh_totp("two_factor_required")
+                    continue
+
+                if self._is_mfa_code_invalid_error(error_code):
+                    logger.warning(
+                        "Epic rejected authenticator TOTP code as invalid or expired; "
+                        "retrying with a fresh code on the MFA page ({}/{})",
+                        self._totp_attempts + 1,
+                        max_totp_attempts,
+                    )
+                    await submit_fresh_totp(error_code)
+                    continue
 
                 raise RuntimeError(error_code)
 
@@ -370,8 +509,69 @@ class EpicAuthorization:
                     )
                 continue
 
-            if "true" == await self._get_login_status(timeout_ms=500):
-                return
+            if await self._has_visible_hcaptcha():
+                logger.warning(
+                    "Login captcha is visible during authentication outcome; solving before "
+                    "continuing | current_url='{}'",
+                    self.page.url,
+                )
+                extend_deadline("captcha-visible", 180)
+                challenge_solved = False
+                try:
+                    challenge_signal = await wait_for_challenge_signal(
+                        agent,
+                        context="login_mfa",
+                        timeout_seconds=min(
+                            settings.EXECUTION_TIMEOUT + settings.RESPONSE_TIMEOUT + 5,
+                            max(1.0, deadline - time.monotonic()),
+                        ),
+                    )
+                    challenge_solved = challenge_signal is ChallengeSignal.SUCCESS
+                    if challenge_solved:
+                        extend_deadline("captcha-solved", 120)
+                    else:
+                        logger.warning(
+                            "Login captcha did not succeed during authentication outcome | "
+                            "signal={} | current_url='{}'",
+                            challenge_signal.value,
+                            self.page.url,
+                        )
+                except Exception as err:
+                    logger.warning(
+                        "Login captcha solve attempt failed during authentication outcome | err={!r}",
+                        err,
+                    )
+                    extend_deadline("captcha-attempt", 90)
+
+                if challenge_solved and self._is_mfa_page():
+                    if await wait_for_mfa_captcha_settle():
+                        await self.page.wait_for_timeout(500)
+                        continue
+
+                    now = time.monotonic()
+                    if now - self._last_captcha_totp_refresh_at >= captcha_totp_refresh_cooldown:
+                        logger.warning(
+                            "Login captcha finished while Epic is still on MFA page; submitting a "
+                            "fresh authenticator TOTP code"
+                        )
+                        await submit_fresh_totp("captcha_after_mfa")
+                        self._last_captcha_totp_refresh_at = time.monotonic()
+                    else:
+                        logger.debug(
+                            "Skipping immediate duplicate TOTP refresh after captcha; waiting for "
+                            "Epic MFA response"
+                        )
+
+                await self.page.wait_for_timeout(500)
+                continue
+
+            if self._is_mfa_page() and self._totp_attempts == 0:
+                await submit_fresh_totp("mfa_page")
+                continue
+
+            if not self._is_mfa_page() and "/id/login" not in self.page.url:
+                if "true" == await self._get_login_status(timeout_ms=500, warn_timeout=False):
+                    return
 
             await self.page.wait_for_timeout(500)
 
@@ -384,7 +584,47 @@ class EpicAuthorization:
         with suppress(Exception):
             await old_page.close()
 
-    async def _get_login_status(self, timeout_ms: int = 30000) -> str | None:
+    async def _resubmit_password_form(self) -> bool:
+        password_input = self.page.locator("#password")
+        sign_in_button = self.page.locator("#sign-in")
+
+        try:
+            await password_input.wait_for(state="visible", timeout=1000)
+            await sign_in_button.wait_for(state="visible", timeout=1000)
+
+            if not await password_input.input_value(timeout=1000):
+                await password_input.fill(settings.EPIC_PASSWORD.get_secret_value())
+
+            await sign_in_button.click(timeout=5000, no_wait_after=True)
+            await self.page.wait_for_timeout(1000)
+            return True
+        except PlaywrightTimeoutError:
+            return False
+        except Exception as err:
+            logger.warning("Could not resubmit Epic password form after captcha reset: {!r}", err)
+            return False
+
+    async def _submit_login_or_accept_challenge(self) -> None:
+        if await self._has_visible_hcaptcha():
+            logger.warning(
+                "Login hCaptcha appeared before the sign-in button click; entering solve loop"
+            )
+            return
+
+        try:
+            await self.page.locator("#sign-in").click(timeout=10000, no_wait_after=True)
+        except PlaywrightTimeoutError:
+            if await self._has_visible_hcaptcha():
+                logger.warning(
+                    "Login hCaptcha replaced the sign-in button during submission; "
+                    "entering solve loop"
+                )
+                return
+            raise
+
+    async def _get_login_status(
+        self, timeout_ms: int = 30000, *, warn_timeout: bool = True
+    ) -> str | None:
         if self._needs_privacy_policy_correction():
             return None
 
@@ -393,10 +633,11 @@ class EpicAuthorization:
                 "isloggedin", timeout=timeout_ms
             )
         except PlaywrightTimeoutError:
-            logger.warning(
-                "Timed out while waiting for //egs-navigation during auth check | current_url='{}'",
-                self.page.url,
-            )
+            if warn_timeout:
+                logger.warning(
+                    "Timed out while waiting for //egs-navigation during auth check | current_url='{}'",
+                    self.page.url,
+                )
             return None
 
     async def _has_account_session(self) -> bool:
@@ -416,10 +657,64 @@ class EpicAuthorization:
             logger.warning("Failed to verify Epic account session via order history: {!r}", err)
             return False
 
+    async def _establish_store_session(self, timeout_seconds: int = 60) -> bool:
+        """全新 profile 只完成账号门户登录，商店 OAuth 未发起；走一次商店 SSO 端点补齐。"""
+        try:
+            await self.page.goto(URL_STORE_SSO, wait_until="domcontentloaded", timeout=45000)
+        except PlaywrightError as err:
+            logger.warning("Failed to open the Epic store SSO endpoint: {!r}", err)
+            return False
+
+        deadline = time.monotonic() + timeout_seconds
+        account_selected = False
+        while time.monotonic() < deadline:
+            url = self.page.url
+            if not account_selected and "switch-account" in url:
+                account_selected = True
+                if not await self._select_store_sign_in_account():
+                    return False
+                continue
+            if "store.epicgames.com" in url and await self._get_login_status(2000) == "true":
+                logger.success("Epic Store session established via the store SSO endpoint")
+                return True
+            await self.page.wait_for_timeout(1000)
+        logger.warning("Epic Store sign-in hand-off timed out | current_url='{}'", self.page.url)
+        return False
+
+    async def _select_store_sign_in_account(self) -> bool:
+        """在 switch-account 页点选已记录账号；该页渲染较慢，先等账号行出现。"""
+        rows = self.page.get_by_role("button").filter(has_text="@")
+        try:
+            for _ in range(20):
+                if await rows.count():
+                    break
+                await self.page.wait_for_timeout(1000)
+            count = await rows.count()
+            if count == 0:
+                logger.warning("Store sign-in chooser exposed no account row")
+                return False
+            if count > 1:
+                full_email = (settings.EPIC_EMAIL or "").strip()
+                domain = full_email.rsplit("@", 1)[-1].strip() if "@" in full_email else ""
+                for candidate_filter in (full_email, domain):
+                    if not candidate_filter:
+                        continue
+                    narrowed = rows.filter(has_text=candidate_filter)
+                    if await narrowed.count() >= 1:
+                        rows = narrowed
+                        break
+            await rows.first.click(timeout=10000, no_wait_after=True)
+            logger.info("Selected the remembered account on the store sign-in chooser")
+            return True
+        except PlaywrightError as err:
+            logger.warning("Failed to select the Epic account on the sign-in chooser: {!r}", err)
+            return False
+
     async def _ensure_store_session_ready(self, timeout_seconds: int = 45) -> None:
         deadline = time.monotonic() + timeout_seconds
         account_probe_at = time.monotonic() + 8
         account_probe_attempted = False
+        store_handoff_attempted = False
 
         while time.monotonic() < deadline:
             if self._needs_privacy_policy_correction():
@@ -439,6 +734,11 @@ class EpicAuthorization:
             if status == "true":
                 return
             if status == "false":
+                if not store_handoff_attempted:
+                    store_handoff_attempted = True
+                    remaining = max(20, int(deadline - time.monotonic()))
+                    if await self._establish_store_session(timeout_seconds=remaining):
+                        return
                 raise RuntimeError(
                     "Epic store still reports isloggedin=false after authentication. "
                     f"current_url={self.page.url}"
@@ -446,6 +746,10 @@ class EpicAuthorization:
 
             if not account_probe_attempted and time.monotonic() >= account_probe_at:
                 account_probe_attempted = True
+                if not store_handoff_attempted:
+                    store_handoff_attempted = True
+                    if await self._establish_store_session(timeout_seconds=25):
+                        return
                 logger.warning(
                     "Epic navigation login marker did not appear after authentication; "
                     "probing account session via order history."
@@ -497,29 +801,56 @@ class EpicAuthorization:
 
             # 4. 点击登录按钮，触发人机挑战值守监听器
             # Active hCaptcha checkbox
-            await self.page.click("#sign-in")
+            await self._submit_login_or_accept_challenge()
 
             login_confirmed = False
             for challenge_attempt in range(1, 4):
                 logger.debug("Solving login challenge attempt {}/3", challenge_attempt)
-                with suppress(Exception):
-                    await agent.wait_for_challenge()
+                challenge_signal = ChallengeSignal.FAILURE
+                try:
+                    challenge_signal = await wait_for_challenge_signal(
+                        agent,
+                        context=f"login:{challenge_attempt}",
+                        timeout_seconds=(
+                            settings.EXECUTION_TIMEOUT + settings.RESPONSE_TIMEOUT + 5
+                        ),
+                    )
+                except Exception:
+                    pass
 
                 try:
-                    await self._await_login_outcome(point_url, timeout_seconds=25)
+                    await self._await_login_outcome(point_url, agent, timeout_seconds=25)
                     login_confirmed = True
                     break
                 except PlaywrightTimeoutError:
-                    if not await self._has_visible_hcaptcha():
-                        raise
-                    logger.warning(
-                        "Login outcome timed out while captcha is still visible; retrying solve "
-                        "attempt {}/3",
-                        challenge_attempt,
-                    )
+                    if await self._has_visible_hcaptcha():
+                        logger.warning(
+                            "Login outcome timed out while captcha is still visible; "
+                            "retrying solve attempt {}/3 | signal={}",
+                            challenge_attempt,
+                            challenge_signal.value,
+                        )
+                        continue
+
+                    if challenge_attempt < 3 and await self._resubmit_password_form():
+                        logger.warning(
+                            "Login captcha disappeared without authentication; resubmitted the "
+                            "password form before solve attempt {}/3",
+                            challenge_attempt + 1,
+                        )
+                        try:
+                            await self._await_login_outcome(point_url, agent, timeout_seconds=8)
+                            login_confirmed = True
+                            break
+                        except PlaywrightTimeoutError:
+                            if not await self._has_visible_hcaptcha():
+                                raise
+                        continue
+
+                    raise
 
             if not login_confirmed:
-                await self._await_login_outcome(point_url, timeout_seconds=10)
+                await self._await_login_outcome(point_url, agent, timeout_seconds=10)
             logger.success("Login success")
 
             if self._needs_mfa_setup_prompt() and not await self._dismiss_mfa_setup_prompt(
@@ -537,11 +868,13 @@ class EpicAuthorization:
             logger.warning(f"Login attempt failed: {err!r}")
             sr = SCREENSHOTS_DIR.joinpath("authorization")
             sr.mkdir(parents=True, exist_ok=True)
+            with suppress(Exception):
+                await redact_totp_inputs(self.page)
             await self.page.screenshot(path=sr.joinpath(f"login-{int(time.time())}.png"))
             if isinstance(err, EpicAuthenticationFatalError):
                 logger.error(
-                    "Epic account requires two-factor authentication, which is not supported by this project. "
-                    "Disable Epic 2FA (email / SMS / authenticator) and rerun the workflow."
+                    "Epic account requires two-factor authentication. Configure EPIC_TOTP_SECRET "
+                    "for authenticator app 2FA, or disable Epic 2FA and rerun the workflow."
                 )
                 raise
             if isinstance(err, EpicManualActionRequiredError):
@@ -551,8 +884,13 @@ class EpicAuthorization:
 
     async def invoke(self) -> bool:
         self.page.on("response", self._on_response_anything)
+        self._totp_attempts = 0
+        self._invalid_totp_rejections = 0
+        self._last_captcha_totp_refresh_at = 0.0
 
-        for attempt in range(1, 4):
+        max_attempts = settings.AUTH_MAX_ATTEMPTS
+        silent_handoff_attempts = 0
+        for attempt in range(1, max_attempts + 1):
             await self._goto_claim_page()
 
             if self._needs_privacy_policy_correction():
@@ -563,8 +901,43 @@ class EpicAuthorization:
                 return False
 
             if "true" == await self._get_login_status():
-                logger.success("Epic Games is already logged in")
-                return True
+                # `isloggedin` 只说明商店 token 还有效：它由 refresh token 在每次页面加载时
+                # 自动续期，而账号层 auth（8h / 24h）过期之后它仍然是 "true"。原版据此直接
+                # 判定"已登录"并返回，于是失效的会话永远不会触发重新登录，之后每次点击购买
+                # 都会被重定向到 /id/login/switch-account，整轮空转十几分钟才在收尾复核时失败。
+                # 这里用订单历史接口复核一次（约 2 秒），不通过就落到下面的 _login() 真登录。
+                if await self._has_account_session():
+                    logger.success("Epic Games is already logged in")
+                    return True
+                logger.warning(
+                    "Store reports a logged-in session but the order-history probe rejected it; "
+                    "forcing a fresh login"
+                )
+                await self._goto_claim_page()
+                if await self._has_account_session():
+                    logger.success("Epic Games is already logged in (session confirmed on retry)")
+                    return True
+
+            # 会话 token（8h/24h）过期时 EPIC_SSO_RM 往往仍有效：先走商店 SSO 端点静默续期，
+            # 订单探针复核通过就不再走密码登录。
+            if silent_handoff_attempts < SILENT_HANDOFF_MAX_ATTEMPTS:
+                silent_handoff_attempts += 1
+                if await self._establish_store_session(timeout_seconds=60):
+                    await self._goto_claim_page()
+                    if await self._has_account_session():
+                        logger.success(
+                            "Epic session restored silently via the store SSO endpoint"
+                        )
+                        return True
+                    logger.warning(
+                        "Silent store session hand-off succeeded but the account probe still failed"
+                    )
+                else:
+                    logger.info(
+                        "Silent store session hand-off unavailable ({}/{})",
+                        silent_handoff_attempts,
+                        SILENT_HANDOFF_MAX_ATTEMPTS,
+                    )
 
             try:
                 if await self._login():
@@ -575,13 +948,15 @@ class EpicAuthorization:
                 logger.error("Authentication aborted because Epic 2FA is still enabled")
                 return False
 
-            if attempt < 3:
+            if attempt < max_attempts:
                 logger.warning(
-                    "Authentication attempt {}/3 failed; resetting page state before retry", attempt
+                    "Authentication attempt {}/{} failed; resetting page state before retry",
+                    attempt,
+                    max_attempts,
                 )
                 with suppress(Exception):
                     await self.page.context.clear_cookies()
                 await self._replace_page()
 
-        logger.error("Epic Games authentication failed after 3 attempts")
+        logger.error("Epic Games authentication failed after {} attempts", max_attempts)
         return False
